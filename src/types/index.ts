@@ -18,3 +18,46 @@ export interface Repository {
   lastAnalysis: string; status: string; checks: Check[]
 }
 export interface AnalysisRun { id: string; repoId: string; time: string; files: number; findings: number; status: 'completed' | 'completed-with-findings' | 'failed' }
+
+export type SetupStatus = 'configured' | 'partial' | 'not-configured'
+
+export interface TestedMethodItem {
+  id: string
+  prNumber: string
+  title: string
+  count: number
+}
+
+export interface RepoDeveloper {
+  name: string
+  avatar?: string
+  initials?: string
+}
+
+export interface RepoCardData {
+  id: string
+  name: string
+  org: string
+  externalUrl?: string
+  status: SetupStatus
+  claudeCode: {
+    status: SetupStatus
+    badgeCount?: number
+    resources?: string[]
+    plugins?: string[]
+  }
+  ciAgent: {
+    status: SetupStatus
+    badgeCount?: number
+  }
+  lastActiveText: string
+  coverage?: number | null
+  coverageDelta?: string
+  activePrs: number
+  mergedPrs?: number | null
+  testedMethods?: TestedMethodItem[]
+  testedMethodsUpdated?: string
+  lastActiveUsers: RepoDeveloper[]
+  language?: string
+  branch?: string
+}

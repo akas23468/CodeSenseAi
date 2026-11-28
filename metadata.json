@@ -1,0 +1,8 @@
+{
+  "name": "CodeSense AI",
+  "description": "Code intelligence and security review dashboard for automated vulnerability detection and repository analysis.",
+  "permissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

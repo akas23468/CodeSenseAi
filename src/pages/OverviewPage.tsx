@@ -1,5 +1,6 @@
+import { Link } from 'react-router-dom'
 import { Bar, BarChart, Cell, ResponsiveContainer, XAxis, YAxis } from 'recharts'
-import { ArrowDown, ArrowUp, CheckCircle2, FileCode2, FileText, ListChecks, Play, ShieldAlert, TriangleAlert } from 'lucide-react'
+import { ArrowDown, ArrowUp, CheckCircle2, FileCode2, FileText, FolderGit2, ListChecks, Play, ScanSearch, ShieldAlert, TriangleAlert } from 'lucide-react'
 import { repos, runs } from '../data/demoData'
 import { SEV_ORDER, useFindings, type SortKey } from '../hooks/useFindings'
 import { useApp } from '../state'
@@ -33,9 +34,11 @@ export default function OverviewPage() {
     <section className="flex flex-wrap items-end justify-between gap-3">
       <div><h1 className="text-xl font-semibold">Repository Intelligence</h1>
         <p className="text-sub">Understand your codebase. Investigate risks. Validate every fix.</p></div>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
+        <Link to="/code-review" className="btn btn-primary"><ScanSearch size={14} aria-hidden />Code Review & Bugs</Link>
+        <Link to="/repositories" className="btn"><FolderGit2 size={14} aria-hidden />Repositories Overview</Link>
         <button className="btn" onClick={() => toast('Reports are not built yet.')}><FileText size={14} aria-hidden />View Reports</button>
-        <button className="btn btn-primary" onClick={() => setAnalyseOpen(true)}><Play size={14} aria-hidden />Analyse Repository</button></div>
+        <button className="btn" onClick={() => setAnalyseOpen(true)}><Play size={14} aria-hidden />Analyse Repository</button></div>
     </section>
 
     <section aria-label="Repository context" className="card flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
