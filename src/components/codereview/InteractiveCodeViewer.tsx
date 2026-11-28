@@ -1,312 +1,547 @@
-import React, { useState, useEffect } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
-  ShieldAlert,
   AlertTriangle,
-  Info,
-  Copy,
   Check,
-  Sparkles,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  Info,
   Maximize2,
   Minimize2,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
   Wrench,
-  ChevronDown,
-  ChevronUp,
-  FileCode2,
-  X
 } from 'lucide-react'
-import type { ReviewFile, CodeBug } from '../../data/codeReviewData'
+import type { BugSeverity, CodeBug, ReviewFile } from '../../data/codeReviewData'
 import { useToast } from '../ui'
 
 interface InteractiveCodeViewerProps {
   file: ReviewFile
-  activeBugId?: string | null
-  onClose?: () => void
-  onApplyFix?: (fileId: string, bugId: string, newSnippet: string) => void
+  activeBugId: string | null
+  onSelectBug: (bugId: string | null) => void
+  fixedBugs: Record<string, string>
+  onApplyFix: (bug: CodeBug) => void
+  onRevertFix: (bugId: string) => void
+}
+
+type TokenKind = 'plain' | 'comment' | 'string' | 'keyword' | 'number' | 'key'
+
+interface Token {
+  text: string
+  kind: TokenKind
+}
+
+const TS_KEYWORDS = new Set([
+  'import', 'from', 'export', 'default', 'const', 'let', 'var', 'function',
+  'return', 'if', 'else', 'try', 'catch', 'async', 'await', 'new', 'throw',
+  'interface', 'type', 'true', 'false', 'null', 'undefined',
+])
+
+const PY_KEYWORDS = new Set([
+  'import', 'from', 'def', 'return', 'if', 'else', 'elif', 'and', 'or', 'not',
+  'in', 'for', 'None', 'True', 'False', 'class', 'try', 'except', 'with', 'as',
+])
+
+function tokenizeLine(line: string, language: ReviewFile['language']): Token[] {
+  if (!line) return [{ text: ' ', kind: 'plain' }]
+
+  const tokens: Token[] = []
+  let i = 0
+  const n = line.length
+
+  const push = (text: string, kind: TokenKind) => {
+    if (!text) return
+    tokens.push({ text, kind })
+  }
+
+  while (i < n) {
+    // Line comments
+    if (
+      (language === 'typescript' && line[i] === '/' && line[i + 1] === '/') ||
+      (language === 'python' && line[i] === '#')
+    ) {
+      push(line.slice(i), 'comment')
+      break
+    }
+
+    // Strings (', ", `)
+    const ch = line[i]
+    if (ch === '"' || ch === "'" || (language === 'typescript' && ch === '`')) {
+      const quote = ch
+      let j = i + 1
+      while (j < n && line[j] !== quote) {
+        if (line[j] === '\\' && j + 1 < n) j += 2
+        else j += 1
+      }
+      if (j < n) j += 1
+      const slice = line.slice(i, j)
+      // JSON property keys vs values
+      if (language === 'json' && line.slice(j).trimStart().startsWith(':')) {
+        push(slice, 'key')
+      } else {
+        push(slice, 'string')
+      }
+      i = j
+      continue
+    }
+
+    // Python f-string prefix
+    if (language === 'python' && ch === 'f' && (line[i + 1] === '"' || line[i + 1] === "'")) {
+      const quote = line[i + 1]
+      let j = i + 2
+      while (j < n && line[j] !== quote) {
+        if (line[j] === '\\' && j + 1 < n) j += 2
+        else j += 1
+      }
+      if (j < n) j += 1
+      push(line.slice(i, j), 'string')
+      i = j
+      continue
+    }
+
+    // Numbers
+    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
+      let j = i + 1
+      while (j < n && /[0-9.]/.test(line[j])) j += 1
+      push(line.slice(i, j), 'number')
+      i = j
+      continue
+    }
+
+    // Identifiers / keywords
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_$]/.test(line[j])) j += 1
+      const word = line.slice(i, j)
+      const isKw =
+        (language === 'typescript' && TS_KEYWORDS.has(word)) ||
+        (language === 'python' && PY_KEYWORDS.has(word)) ||
+        (language === 'json' && (word === 'true' || word === 'false' || word === 'null'))
+      push(word, isKw ? 'keyword' : 'plain')
+      i = j
+      continue
+    }
+
+    // Plain characters
+    let j = i + 1
+    while (
+      j < n &&
+      !/[A-Za-z0-9_$"'`#]/.test(line[j]) &&
+      !(language === 'typescript' && line[j] === '/' && line[j + 1] === '/')
+    ) {
+      j += 1
+    }
+    push(line.slice(i, j), 'plain')
+    i = j
+  }
+
+  return tokens
+}
+
+const TOKEN_CLASSES: Record<TokenKind, string> = {
+  plain: 'text-[#DCE3EE]',
+  comment: 'text-[#64748B] italic',
+  string: 'text-[#86EFAC]',
+  keyword: 'text-[#C4B5FD]',
+  number: 'text-[#FCD34D]',
+  key: 'text-[#93C5FD]',
+}
+
+function getSeverityMeta(severity: BugSeverity) {
+  switch (severity) {
+    case 'critical':
+      return {
+        label: 'Critical',
+        Icon: ShieldAlert,
+        textClass: 'text-[#F87171]',
+        rowTint: 'bg-[#EF4444]/[0.09] hover:bg-[#EF4444]/[0.14]',
+        rowSelectedTint: 'bg-[#EF4444]/[0.16]',
+        markerClass: 'bg-[#F87171]',
+      }
+    case 'high':
+      return {
+        label: 'High',
+        Icon: AlertTriangle,
+        textClass: 'text-[#FB923C]',
+        rowTint: 'bg-[#F97316]/[0.08] hover:bg-[#F97316]/[0.13]',
+        rowSelectedTint: 'bg-[#F97316]/[0.15]',
+        markerClass: 'bg-[#FB923C]',
+      }
+    case 'medium':
+      return {
+        label: 'Medium',
+        Icon: AlertTriangle,
+        textClass: 'text-[#FBBF24]',
+        rowTint: 'bg-[#F59E0B]/[0.07] hover:bg-[#F59E0B]/[0.12]',
+        rowSelectedTint: 'bg-[#F59E0B]/[0.14]',
+        markerClass: 'bg-[#FBBF24]',
+      }
+    case 'low':
+      return {
+        label: 'Low',
+        Icon: Info,
+        textClass: 'text-[#60A5FA]',
+        rowTint: 'bg-[#3B82F6]/[0.07] hover:bg-[#3B82F6]/[0.12]',
+        rowSelectedTint: 'bg-[#3B82F6]/[0.14]',
+        markerClass: 'bg-[#60A5FA]',
+      }
+  }
 }
 
 export const InteractiveCodeViewer: React.FC<InteractiveCodeViewerProps> = ({
   file,
   activeBugId,
-  onClose,
-  onApplyFix
+  onSelectBug,
+  fixedBugs,
+  onApplyFix,
+  onRevertFix,
 }) => {
   const toast = useToast()
-  const [selectedBugId, setSelectedBugId] = useState<string | null>(activeBugId || null)
-  const [diffModeBugId, setDiffModeBugId] = useState<string | null>(null)
-  const [copiedLine, setCopiedLine] = useState<number | null>(null)
   const [isExpanded, setIsExpanded] = useState(false)
-  const [appliedFixes, setAppliedFixes] = useState<Record<string, boolean>>({})
+  const [copiedId, setCopiedId] = useState<string | null>(null)
 
-  // If activeBugId prop changes, sync selection
+  const lines = useMemo(() => file.content.split('\n'), [file.content])
+
+  const bugByLine = useMemo(() => {
+    const map = new Map<number, CodeBug>()
+    for (const bug of file.bugs) {
+      map.set(bug.lineNumber, bug)
+    }
+    return map
+  }, [file.bugs])
+
+  // Scroll the selected bug line into view smoothly when activeBugId changes
   useEffect(() => {
-    if (activeBugId) {
-      setSelectedBugId(activeBugId)
-    } else if (file.bugs.length > 0) {
-      setSelectedBugId(file.bugs[0].id)
+    if (!activeBugId) return
+    const bug = file.bugs.find((b) => b.id === activeBugId)
+    if (!bug) return
+    const el = document.getElementById(`code-line-${file.id}-${bug.lineNumber}`)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }
-  }, [activeBugId, file])
+  }, [activeBugId, file.id, file.bugs])
 
-  const lines = file.content.split('\n')
+  const openBugCount = file.bugs.filter((b) => !fixedBugs[b.id]).length
+  const activeBugIndex = file.bugs.findIndex((b) => b.id === activeBugId)
 
-  const copyLine = (lineNum: number, lineContent: string) => {
-    navigator.clipboard.writeText(lineContent)
-    setCopiedLine(lineNum)
-    toast(`Copied line ${lineNum} to clipboard.`)
-    setTimeout(() => setCopiedLine(null), 2000)
+  const handleCopyText = async (text: string, id: string, message: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedId(id)
+      toast(message)
+      setTimeout(() => setCopiedId(null), 1800)
+    } catch {
+      toast('Clipboard access blocked.', 'err')
+    }
   }
 
-  const handleApplyFix = (bug: CodeBug) => {
-    if (!bug.fixedCodeSnippet) return
-    setAppliedFixes(prev => ({ ...prev, [bug.id]: true }))
-    onApplyFix?.(file.id, bug.id, bug.fixedCodeSnippet)
-    toast(`AI Fix applied to line ${bug.lineNumber}!`)
-  }
-
-  const getSeverityPill = (sev: CodeBug['severity']) => {
-    switch (sev) {
-      case 'critical':
-        return <span className="inline-flex items-center gap-1 rounded bg-[#EF4444]/20 border border-[#EF4444]/40 px-2 py-0.5 text-xs font-semibold text-[#F87171]"><ShieldAlert size={12} /> Critical</span>
-      case 'high':
-        return <span className="inline-flex items-center gap-1 rounded bg-[#F97316]/20 border border-[#F97316]/40 px-2 py-0.5 text-xs font-semibold text-[#FB923C]"><AlertTriangle size={12} /> High</span>
-      case 'medium':
-        return <span className="inline-flex items-center gap-1 rounded bg-[#F59E0B]/20 border border-[#F59E0B]/40 px-2 py-0.5 text-xs font-semibold text-[#FBBF24]"><AlertTriangle size={12} /> Medium</span>
-      case 'low':
-        return <span className="inline-flex items-center gap-1 rounded bg-[#3B82F6]/20 border border-[#3B82F6]/40 px-2 py-0.5 text-xs font-semibold text-[#60A5FA]"><Info size={12} /> Low</span>
-      default:
-        return <span className="inline-flex items-center gap-1 rounded bg-gray-500/20 border border-gray-500/40 px-2 py-0.5 text-xs font-semibold text-gray-300"><Info size={12} /> Info</span>
-    }
+  const jumpToIndex = (nextIndex: number) => {
+    if (file.bugs.length === 0) return
+    const wrapped = (nextIndex + file.bugs.length) % file.bugs.length
+    onSelectBug(file.bugs[wrapped].id)
   }
 
   return (
-    <div className={`card overflow-hidden rounded-xl border border-[#272D38] bg-[#0E1217] shadow-2xl transition-all duration-200 ${isExpanded ? 'fixed inset-4 z-50 flex flex-col' : 'my-4'}`}>
-      {/* File Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222834] bg-[#12161E] px-4 py-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="flex h-7 w-7 items-center justify-center rounded bg-elev text-accent">
-            <FileCode2 size={16} />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="mono text-sm font-semibold text-ink truncate">{file.path}</span>
-              <span className="rounded bg-elev px-2 py-0.5 text-[11px] font-mono text-mute uppercase">{file.language}</span>
-            </div>
-            <div className="flex items-center gap-2 text-xs text-sub mt-0.5">
-              <span>{lines.length} lines</span>
-              <span>•</span>
-              <span className="text-[#F87171] font-medium">{file.bugs.length} detected bug{file.bugs.length !== 1 ? 's' : ''} in code</span>
-            </div>
-          </div>
+    <section
+      aria-label={`Source code for ${file.path}`}
+      className={`flex flex-col overflow-hidden rounded-lg border border-[#242B38] bg-[#0D1016] ${
+        isExpanded ? 'fixed inset-4 z-50 shadow-2xl' : 'h-full min-h-[540px]'
+      }`}
+    >
+      {/* File Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#202632] bg-[#12161E] px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <FileCode2 size={16} className="shrink-0 text-[#8B9CF6]" aria-hidden />
+          <span className="mono truncate text-[13px] font-medium text-[#F1F5F9]">
+            {file.path}
+          </span>
+          <span className="hidden items-center gap-1.5 text-xs text-[#7C8797] sm:inline-flex">
+            <span aria-hidden>·</span>
+            <span className="capitalize">{file.language}</span>
+            <span aria-hidden>·</span>
+            <span className="tabular-nums">{lines.length} lines</span>
+          </span>
         </div>
 
-        {/* Action Controls */}
         <div className="flex items-center gap-2">
-          {file.bugs.length > 0 && (
-            <div className="flex items-center gap-1.5 bg-[#191E27] px-2 py-1 rounded text-xs text-sub">
-              <span>Jump to bug:</span>
-              {file.bugs.map(b => (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() => setSelectedBugId(b.id === selectedBugId ? null : b.id)}
-                  className={`px-1.5 py-0.5 rounded font-mono text-xs transition-colors ${selectedBugId === b.id ? 'bg-[#EF4444] text-white font-bold' : 'bg-surf hover:bg-elev text-sub'}`}
-                  title={`Line ${b.lineNumber}: ${b.title}`}
-                >
-                  L{b.lineNumber}
-                </button>
-              ))}
+          {/* Quick issue line jumpers */}
+          {file.bugs.length > 0 ? (
+            <div className="flex items-center gap-1 rounded-md bg-[#0B0E14] p-0.5 border border-[#202632]">
+              {file.bugs.map((bug) => {
+                const isFixed = Boolean(fixedBugs[bug.id])
+                const isActive = activeBugId === bug.id
+                const meta = getSeverityMeta(bug.severity)
+                return (
+                  <button
+                    key={bug.id}
+                    type="button"
+                    onClick={() => onSelectBug(isActive ? null : bug.id)}
+                    className={`mono whitespace-nowrap rounded px-2 py-1 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-[#252D3D] text-[#F1F5F9]'
+                        : isFixed
+                          ? 'text-[#4ADE80] hover:bg-[#181D27]'
+                          : `${meta.textClass} hover:bg-[#181D27]`
+                    }`}
+                    title={`Line ${bug.lineNumber}: ${bug.title}`}
+                  >
+                    L{bug.lineNumber}
+                  </button>
+                )
+              })}
             </div>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4ADE80]">
+              <ShieldCheck size={14} aria-hidden />
+              No security issues
+            </span>
           )}
 
           <button
             type="button"
-            onClick={() => {
-              navigator.clipboard.writeText(file.content)
-              toast('Full file content copied.')
-            }}
+            onClick={() => handleCopyText(file.content, 'full-file', 'File code copied.')}
             className="icon-btn"
-            title="Copy file content"
+            aria-label="Copy source code"
+            title="Copy source code"
           >
-            <Copy size={15} />
+            {copiedId === 'full-file' ? <Check size={15} className="text-[#4ADE80]" /> : <Copy size={15} />}
           </button>
 
           <button
             type="button"
-            onClick={() => setIsExpanded(v => !v)}
+            onClick={() => setIsExpanded((v) => !v)}
             className="icon-btn"
-            title={isExpanded ? 'Collapse' : 'Expand full screen'}
+            aria-label={isExpanded ? 'Exit full screen' : 'Expand full screen'}
+            title={isExpanded ? 'Exit full screen' : 'Expand full screen'}
           >
             {isExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              className="icon-btn hover:text-err"
-              title="Close code viewer"
-            >
-              <X size={16} />
-            </button>
-          )}
         </div>
       </div>
 
-      {/* Code Viewer Container */}
-      <div className={`overflow-x-auto font-mono text-[13px] leading-relaxed select-text ${isExpanded ? 'flex-1 overflow-y-auto' : 'max-h-[560px] overflow-y-auto'}`}>
+      {/* Code Viewport */}
+      <div className="flex-1 overflow-auto font-mono text-[13px] leading-[1.65]">
         <table className="w-full border-collapse">
           <tbody>
-            {lines.map((lineContent, index) => {
+            {lines.map((rawLine, index) => {
               const lineNum = index + 1
-              const bugOnThisLine = file.bugs.find(b => b.lineNumber === lineNum)
-              const isBugLine = !!bugOnThisLine
-              const isSelectedBug = bugOnThisLine && selectedBugId === bugOnThisLine.id
-              const isFixed = bugOnThisLine && appliedFixes[bugOnThisLine.id]
+              const bug = bugByLine.get(lineNum)
+              const isFixed = bug ? Boolean(fixedBugs[bug.id]) : false
+              const isSelected = bug ? activeBugId === bug.id : false
+              const displayedLine = isFixed && bug ? fixedBugs[bug.id] : rawLine
+              const meta = bug ? getSeverityMeta(bug.severity) : null
+              const tokens = tokenizeLine(displayedLine, file.language)
+
+              const rowClass = bug
+                ? isFixed
+                  ? 'bg-[#22C55E]/[0.08] hover:bg-[#22C55E]/[0.12] cursor-pointer'
+                  : isSelected
+                    ? `${meta!.rowSelectedTint} cursor-pointer`
+                    : `${meta!.rowTint} cursor-pointer`
+                : 'hover:bg-[#141923]'
 
               return (
                 <React.Fragment key={lineNum}>
-                  {/* Source Code Line Row */}
                   <tr
-                    id={`file-line-${lineNum}`}
-                    className={`group transition-colors ${
-                      isSelectedBug
-                        ? 'bg-[#EF4444]/15 border-l-4 border-l-[#EF4444]'
-                        : isBugLine
-                        ? 'bg-[#EF4444]/5 hover:bg-[#EF4444]/10 border-l-2 border-l-[#EF4444]/50'
-                        : 'hover:bg-[#161B23]'
-                    }`}
+                    id={`code-line-${file.id}-${lineNum}`}
+                    onClick={() => {
+                      if (bug) {
+                        onSelectBug(isSelected ? null : bug.id)
+                      }
+                    }}
+                    className={`transition-colors duration-100 ${rowClass}`}
                   >
-                    {/* Line Number Column */}
-                    <td className="w-14 select-none px-3 py-1 text-right text-xs text-mute/60 border-r border-[#222834] group-hover:text-mute">
-                      <div className="flex items-center justify-end gap-1.5">
-                        {isBugLine && (
+                    {/* Line Gutter */}
+                    <td className="w-14 select-none border-r border-[#1C222E] px-3 py-0.5 text-right text-xs tabular-nums text-[#5B6678]">
+                      <div className="flex items-center justify-end gap-2">
+                        {bug ? (
                           <span
-                            className={`h-2 w-2 rounded-full shrink-0 ${isFixed ? 'bg-[#22C55E]' : 'bg-[#EF4444] animate-pulse'}`}
-                            title={isFixed ? 'Fix Applied' : 'Bug Detected on this line'}
+                            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                              isFixed ? 'bg-[#4ADE80]' : meta!.markerClass
+                            }`}
+                            aria-hidden
                           />
-                        )}
+                        ) : null}
                         <span>{lineNum}</span>
                       </div>
                     </td>
 
-                    {/* Code Content Column */}
-                    <td className="px-4 py-1 text-ink whitespace-pre font-mono">
-                      <div className="flex items-center justify-between gap-4">
-                        <span className={isBugLine && !isFixed ? 'text-[#FCA5A5] font-medium' : isFixed ? 'text-[#86EFAC]' : ''}>
-                          {isFixed && bugOnThisLine?.fixedCodeSnippet
-                            ? bugOnThisLine.fixedCodeSnippet
-                            : lineContent || ' '}
-                        </span>
+                    {/* Syntax-Highlighted Code Line */}
+                    <td className="px-4 py-0.5">
+                      <div className="flex items-center justify-between gap-6">
+                        <code className="whitespace-pre">
+                          {tokens.map((tok, tIdx) => (
+                            <span key={tIdx} className={TOKEN_CLASSES[tok.kind]}>
+                              {tok.text}
+                            </span>
+                          ))}
+                        </code>
 
-                        {/* Interactive toggle button on the line */}
-                        {bugOnThisLine && (
+                        {bug && meta && (
                           <button
                             type="button"
-                            onClick={() => setSelectedBugId(selectedBugId === bugOnThisLine.id ? null : bugOnThisLine.id)}
-                            className="opacity-90 hover:opacity-100 flex items-center gap-1.5 rounded px-2 py-0.5 text-xs font-sans font-medium transition-transform cursor-pointer shadow-sm ml-auto"
-                            style={{
-                              backgroundColor: isFixed ? '#166534' : '#991B1B',
-                              color: '#FFFFFF'
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onSelectBug(isSelected ? null : bug.id)
                             }}
+                            className={`ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2 py-0.5 font-sans text-xs font-medium transition-colors cursor-pointer ${
+                              isFixed
+                                ? 'bg-[#14291E] text-[#4ADE80] hover:bg-[#193526]'
+                                : isSelected
+                                  ? 'bg-[#242B3B] text-[#F1F5F9]'
+                                  : `bg-[#161B26] ${meta.textClass} hover:bg-[#1E2534]`
+                            }`}
                           >
-                            <ShieldAlert size={12} />
-                            <span>{isFixed ? 'Fixed' : 'Inspect Bug'}</span>
-                            {selectedBugId === bugOnThisLine.id ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            {isFixed ? (
+                              <>
+                                <CheckCircle2 size={12} aria-hidden />
+                                <span>Fixed</span>
+                              </>
+                            ) : (
+                              <>
+                                <meta.Icon size={12} aria-hidden />
+                                <span>{meta.label}</span>
+                                <span className="hidden text-[#7C8797] xl:inline">· {bug.title}</span>
+                              </>
+                            )}
                           </button>
                         )}
                       </div>
                     </td>
                   </tr>
 
-                  {/* IN-LINE BUG INSPECTION & FIX DRAWER DIRECTLY UNDER THE LINE OF CODE */}
-                  {bugOnThisLine && selectedBugId === bugOnThisLine.id && (
-                    <tr className="bg-[#121620] border-y border-[#2E3646]">
+                  {/* Inline Security Detail Row */}
+                  {bug && isSelected && meta && (
+                    <tr className="border-y border-[#242B38] bg-[#121620]">
                       <td colSpan={2} className="p-0">
-                        <div className="p-4 bg-gradient-to-b from-[#141822] to-[#0F131A] text-sans">
-                          {/* Bug Banner Header */}
-                          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#232B3B]">
-                            <div className="flex items-center gap-2">
-                              {getSeverityPill(bugOnThisLine.severity)}
-                              <span className="mono text-xs text-mute font-semibold">{bugOnThisLine.ruleId}</span>
-                              <span className="text-xs text-sub">via {bugOnThisLine.tool}</span>
+                        <div className="px-6 py-4 font-sans">
+                          {/* Top metadata + actions */}
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className={`inline-flex items-center gap-1 font-semibold ${isFixed ? 'text-[#4ADE80]' : meta.textClass}`}>
+                                {isFixed ? <CheckCircle2 size={14} aria-hidden /> : <meta.Icon size={14} aria-hidden />}
+                                {isFixed ? 'Resolved' : meta.label}
+                              </span>
+                              <span className="text-[#4B5568]" aria-hidden>·</span>
+                              <span className="mono text-[#9AA4B2]">{bug.ruleId}</span>
+                              <span className="text-[#4B5568]" aria-hidden>·</span>
+                              <span className="text-[#9AA4B2]">{bug.category}</span>
+                              <span className="text-[#4B5568]" aria-hidden>·</span>
+                              <span className="mono tabular-nums text-[#7C8797]">Line {bug.lineNumber}</span>
                             </div>
 
                             <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setDiffModeBugId(diffModeBugId === bugOnThisLine.id ? null : bugOnThisLine.id)}
-                                className="btn !py-1 text-xs"
-                              >
-                                {diffModeBugId === bugOnThisLine.id ? 'Hide Diff' : 'View AI Diff'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleApplyFix(bugOnThisLine)}
-                                className="btn btn-primary !py-1 text-xs"
-                                disabled={isFixed}
-                              >
-                                <Sparkles size={13} />
-                                <span>{isFixed ? 'Fix Applied ✓' : 'Auto-Fix Line'}</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Bug Title & Explanation */}
-                          <div className="mt-3">
-                            <h4 className="text-sm font-semibold text-white flex items-center gap-2">
-                              <span>{bugOnThisLine.title}</span>
-                              <span className="text-xs font-normal text-[#F87171]">(Line {bugOnThisLine.lineNumber})</span>
-                            </h4>
-                            <p className="mt-1 text-xs text-[#CBD5E1] leading-relaxed">
-                              {bugOnThisLine.description}
-                            </p>
-                          </div>
-
-                          {/* Impact description */}
-                          <div className="mt-2.5 rounded bg-[#1A1F2B] p-2.5 border border-[#273040]">
-                            <span className="text-[11px] font-bold uppercase tracking-wider text-[#F87171]">Security Impact: </span>
-                            <span className="text-xs text-sub">{bugOnThisLine.impact}</span>
-                          </div>
-
-                          {/* Suggested Action & Fix Code Block */}
-                          <div className="mt-3">
-                            <div className="text-[11px] font-bold uppercase tracking-wider text-accent mb-1 flex items-center gap-1.5">
-                              <Wrench size={12} />
-                              <span>Recommended Solution</span>
-                            </div>
-                            <p className="text-xs text-sub mb-2">{bugOnThisLine.suggestedFix}</p>
-
-                            {/* Diff View or Proposed Code Snippet */}
-                            {bugOnThisLine.fixedCodeSnippet && (
-                              <div className="rounded border border-[#273040] bg-[#0A0D12] overflow-hidden text-xs">
-                                <div className="flex items-center justify-between bg-[#141923] px-3 py-1.5 border-b border-[#222834]">
-                                  <span className="text-mute font-mono">Suggested replacement:</span>
+                              {file.bugs.length > 1 && (
+                                <div className="flex items-center gap-1 mr-1 text-xs text-[#9AA4B2]">
                                   <button
                                     type="button"
-                                    onClick={() => copyLine(lineNum, bugOnThisLine.fixedCodeSnippet!)}
-                                    className="text-sub hover:text-ink flex items-center gap-1 text-[11px]"
+                                    onClick={() => jumpToIndex(activeBugIndex - 1)}
+                                    className="icon-btn !h-7 !w-7"
+                                    aria-label="Previous security issue"
+                                    title="Previous issue in file"
                                   >
-                                    {copiedLine === lineNum ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
-                                    <span>Copy fix</span>
+                                    <ChevronLeft size={14} />
+                                  </button>
+                                  <span className="tabular-nums px-1">
+                                    {activeBugIndex + 1}/{file.bugs.length}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToIndex(activeBugIndex + 1)}
+                                    className="icon-btn !h-7 !w-7"
+                                    aria-label="Next security issue"
+                                    title="Next issue in file"
+                                  >
+                                    <ChevronRight size={14} />
                                   </button>
                                 </div>
+                              )}
 
-                                {diffModeBugId === bugOnThisLine.id ? (
-                                  <div className="p-3 font-mono text-xs space-y-1">
-                                    <div className="text-[#F87171] bg-[#EF4444]/10 px-2 py-1 rounded">
-                                      - {lineContent}
-                                    </div>
-                                    <div className="text-[#4ADE80] bg-[#22C55E]/10 px-2 py-1 rounded">
-                                      + {bugOnThisLine.fixedCodeSnippet}
-                                    </div>
-                                  </div>
+                              {bug.fixedCodeSnippet && (
+                                isFixed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRevertFix(bug.id)}
+                                    className="btn !py-1 text-xs whitespace-nowrap"
+                                  >
+                                    <RotateCcw size={13} aria-hidden />
+                                    Revert
+                                  </button>
                                 ) : (
-                                  <div className="p-3 font-mono text-xs text-[#4ADE80]">
-                                    {bugOnThisLine.fixedCodeSnippet}
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                                  <button
+                                    type="button"
+                                    onClick={() => onApplyFix(bug)}
+                                    className="btn btn-primary !py-1 text-xs whitespace-nowrap"
+                                  >
+                                    <Wrench size={13} aria-hidden />
+                                    Apply fix
+                                  </button>
+                                )
+                              )}
+                            </div>
                           </div>
+
+                          {/* Title & concise explanation */}
+                          <h4 className="mt-2.5 text-[15px] font-semibold text-[#F1F5F9]">
+                            {bug.title}
+                          </h4>
+                          <p className="mt-1 text-[13px] leading-relaxed text-[#CBD5E1] max-w-3xl">
+                            {bug.description}
+                          </p>
+
+                          {/* Impact & Fix in clean 2-column layout without nested boxes */}
+                          <div className="mt-3.5 grid gap-4 border-t border-[#202634] pt-3.5 md:grid-cols-2">
+                            <div>
+                              <div className="text-xs font-semibold text-[#9AA4B2]">Security risk</div>
+                              <p className="mt-1 text-[13px] leading-relaxed text-[#CBD5E1]">
+                                {bug.impact}
+                              </p>
+                            </div>
+                            <div>
+                              <div className="text-xs font-semibold text-[#9AA4B2]">Recommended fix</div>
+                              <p className="mt-1 text-[13px] leading-relaxed text-[#CBD5E1]">
+                                {bug.suggestedFix}
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Clean diff preview */}
+                          {bug.fixedCodeSnippet && (
+                            <div className="mt-3.5 overflow-hidden rounded-md border border-[#222938] bg-[#090C11]">
+                              <div className="flex items-center justify-between border-b border-[#1D2330] px-3 py-1.5 text-xs text-[#7C8797]">
+                                <span>Suggested line change</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyText(
+                                      bug.fixedCodeSnippet!,
+                                      `fix-${bug.id}`,
+                                      'Fix snippet copied.'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[#9AA4B2] hover:text-[#F1F5F9] cursor-pointer"
+                                >
+                                  {copiedId === `fix-${bug.id}` ? (
+                                    <Check size={12} className="text-[#4ADE80]" />
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
+                                  <span>Copy</span>
+                                </button>
+                              </div>
+                              <div className="mono overflow-x-auto py-2 text-xs leading-relaxed">
+                                <div className="bg-[#EF4444]/[0.10] px-3 py-0.5 text-[#FCA5A5] whitespace-pre">
+                                  - {rawLine}
+                                </div>
+                                <div className="bg-[#22C55E]/[0.10] px-3 py-0.5 text-[#86EFAC] whitespace-pre">
+                                  + {bug.fixedCodeSnippet}
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -318,22 +553,17 @@ export const InteractiveCodeViewer: React.FC<InteractiveCodeViewerProps> = ({
         </table>
       </div>
 
-      {/* Code Viewer Footer */}
-      <div className="flex items-center justify-between border-t border-[#222834] bg-[#12161E] px-4 py-2.5 text-xs text-sub">
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#EF4444]" />
-            <span>Bug highlighted on line</span>
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
-            <span>AI Auto-fix available</span>
-          </span>
-        </div>
-        <div>
-          Click <span className="font-semibold text-ink">"Inspect Bug"</span> on any highlighted line to view vulnerability analysis & AI Fix.
-        </div>
+      {/* Quiet bottom status bar (only real file state, zero fake telemetry) */}
+      <div className="flex items-center justify-between border-t border-[#202632] bg-[#12161E] px-4 py-2 text-xs text-[#7C8797]">
+        <span className="tabular-nums">
+          {openBugCount === 0
+            ? 'All security issues resolved in this file'
+            : `${openBugCount} open security ${openBugCount === 1 ? 'issue' : 'issues'} in this file`}
+        </span>
+        <span className="hidden sm:inline">
+          Click any highlighted line to inspect or apply a fix
+        </span>
       </div>
-    </div>
+    </section>
   )
 }
